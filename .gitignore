@@ -1,0 +1,48 @@
+# Python
+__pycache__/
+*.py[cod]
+*.so
+.pytest_cache/
+.coverage
+coverage.xml
+htmlcov/
+.venv/
+venv/
+env/
+
+# Editor, operating system, and local configuration
+.vscode/
+.idea/
+.DS_Store
+.env
+.env.*
+*.local
+
+# Real workbooks: synthetic test workbooks are created only in temporary directories.
+*.xlsx
+*.xlsm
+*.xlsb
+*.xls
+*.xltx
+*.xltm
+input/*
+!input/.gitkeep
+output/*
+!output/.gitkeep
+
+# Generated privacy artifacts and confidential mapping data
+reports/
+privacy-report.*
+*.audit.json
+*.audit.md
+*_report.json
+*_report.csv
+*_report.txt
+*pseudonym*map*
+*mapping*.json
+*mapping*.csv
+
+# Temporary files
+*.tmp
+*.temp
+~$*
