@@ -84,16 +84,17 @@ def _render_markdown(result: ScanResult) -> str:
     if result.findings:
         lines.extend(
             [
-                "| Worksheet | Location | Source | Category | Severity | Confidence | Manual review | Recommended action |",
-                "| --- | --- | --- | --- | --- | --- | --- | --- |",
+                "| Worksheet | Location | Source | Category | Severity | Confidence | Column context only | Manual review | Recommended action |",
+                "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
             ]
         )
         for finding in result.findings:
             worksheet = finding.sheet_id or "workbook"
             review = "Yes" if finding.manual_review else "No"
+            context_only = "Yes" if finding.context_only else "No"
             lines.append(
                 f"| {worksheet} | {finding.location} | {finding.source} | {finding.category} | "
-                f"{finding.severity} | {finding.confidence} | {review} | {finding.recommended_action} |"
+                f"{finding.severity} | {finding.confidence} | {context_only} | {review} | {finding.recommended_action} |"
             )
     else:
         lines.append("No rule-based findings were produced; manual review is still required.")

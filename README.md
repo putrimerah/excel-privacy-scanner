@@ -21,6 +21,7 @@ This tool is intended to help prepare a workbook for human privacy review before
 - [Scanning a workbook](#scanning-a-workbook)
 - [Understanding scan reports](#understanding-scan-reports)
 - [Sanitizing a workbook](#sanitizing-a-workbook)
+- [Preserving evidence in Excel](#preserving-evidence-in-excel)
 - [Writing a sanitization policy](#writing-a-sanitization-policy)
 - [Policy rules and scopes](#policy-rules-and-scopes)
 - [Excluding rows columns or worksheets](#excluding-rows-columns-or-worksheets)
@@ -132,7 +133,14 @@ python scanner.py scan \
   --output "/local/path/to/privacy-report"
 ```
 
-`--output` may be:
+`--output` is optional. If it is omitted, reports are written beside the source workbook as:
+
+```text
+<workbook-name>-privacy-report.json
+<workbook-name>-privacy-report.md
+```
+
+When supplied, `--output` may be:
 
 - a directory, such as `/local/path/to/privacy-report`;
 - a JSON file path, such as `/local/path/to/privacy-report.json`; or
@@ -145,7 +153,7 @@ Both report formats are always written. For a directory output, the result is:
 /local/path/to/privacy-report/privacy-report.md
 ```
 
-Terminal output intentionally contains only generic completion or failure status; it does not print workbook contents.
+Terminal output shows value-free progress phases, safe worksheet IDs, finding counts, local output paths, and generic completion or failure status. It does not print workbook contents. Scan completion always reports `Sharing status: UNDETERMINED` because a scan cannot determine that a workbook is safe to share.
 
 ## Understanding scan reports
 
@@ -174,13 +182,25 @@ A finding includes only safe metadata:
 
 ## Sanitizing a workbook
 
-Start with the supplied template:
+Create a local policy template:
+
+```bash
+python scanner.py policy init
+```
+
+This writes `sanitization-policy.json` in the current directory. To choose another local path:
+
+```bash
+python scanner.py policy init --output "/local/path/to/policy.json"
+```
+
+The generated template is deliberately **unapproved** (`"approved": false`). Review and adapt it, then explicitly change that value to `true` before it can be used. The source template is also available at:
 
 ```text
 examples/sanitization-policy.example.json
 ```
 
-Copy it to a trusted local directory, review it, and adapt it for the workbook. Then run:
+Then run:
 
 ```bash
 python scanner.py sanitize \
@@ -189,7 +209,13 @@ python scanner.py sanitize \
   --output "/local/path/to/workbook-sanitized.xlsx"
 ```
 
-Expected local outputs:
+`--output` is optional. If it is omitted, the sanitizer creates a distinct copy beside the source workbook using this pattern:
+
+```text
+<workbook-name>-sanitized.<original-extension>
+```
+
+The output must have the same OOXML extension as the input and must be a different path. For example, the command creates:
 
 ```text
 /local/path/to/workbook-sanitized.xlsx
@@ -197,11 +223,46 @@ Expected local outputs:
 /local/path/to/workbook-sanitized.audit.md
 ```
 
+### Quick conservative first pass
+
+If a reviewed custom policy is not available, an explicit built-in conservative policy can be selected instead of `--policy`:
+
+```bash
+python scanner.py sanitize \
+  --input "/local/path/to/workbook.xlsx" \
+  --use-conservative-policy
+```
+
+`--policy` and `--use-conservative-policy` are mutually exclusive. The conservative option removes uncertain findings, sensitive formulas, hyperlinks, comments, metadata, and defined names; pseudonymizes names, emails, and identifiers; masks or generalizes common personal identifiers; and blocks on unmatched findings. It does not delete rows, columns, or worksheets automatically and never persists pseudonym mappings.
+
+This is a convenience option, not a safety guarantee. Read the audit and complete manual review before sharing anything externally.
+
 The command returns:
 
-- exit code `0` when the output rescans without unresolved rule-based risks; manual review is still required;
-- exit code `1` when an output was created but post-sanitization validation found unresolved risks; review the audit before doing anything with it;
+- exit code `0` when the output rescans without unresolved rule-based risks. The CLI reports `Sharing status: UNDETERMINED`; manual review is still required and the workbook is not declared safe.
+- exit code `1` when an output was created but post-sanitization validation found unresolved risks. The CLI reports `Sharing status: UNSAFE FOR EXTERNAL SHARING PENDING MANUAL REVIEW`; review the audit before doing anything with it;
 - exit code `2` when the operation is blocked or fails safely. No workbook contents are printed.
+
+## Preserving evidence in Excel
+
+Use an evidence policy when a note needs to retain the sequence of events around a sensitive identifier. The synthetic note `Closed the ticket after operator@example.invalid confirmed.` becomes `Closed the ticket after EMAIL_ADDRESS-0001 confirmed.` The same matched address receives the same pseudonym within a run.
+
+```bash
+python scanner.py scan --input evidence.xlsx
+python scanner.py policy init --evidence --output evidence-policy.json
+```
+
+Review the scan report and generated policy locally. Set `"approved": true` after choosing where surrounding text may be retained, then run the sanitizer.
+
+```bash
+python scanner.py sanitize --input evidence.xlsx --policy evidence-policy.json --output evidence-sanitized.xlsx
+```
+
+The evidence template uses `"scope": "match"` for email addresses, Indonesian phone numbers, NIK, and NPWP. Use the existing `sheet_id` and `column` selectors to limit a match rule to reviewed notes or timeline columns. Rules use the first matching entry, so put scoped rules before category-wide fallbacks. Omit `scope` or set it to `"cell"` to transform the whole value.
+
+- Identifiers detected only from column context and non-text values use whole-cell transformations. If a whole-cell rule applies alongside match rules, the whole-cell transformation takes precedence. Overlapping identifiers covered by match rules receive one `[REDACTED]` marker.
+- The template blocks uncertain and unmatched findings. Review those locations locally before deciding whether to remove the entire value or exclude a record. The audit shows whether a transformation affected a match or the whole cell and flags residual findings after saving.
+- Review retained text and linked records for details that could identify people or disclose confidential information. The rules can miss names, indirect identifiers, and sensitive meaning in a narrative. The audit records transformations for review and provides no attestation of evidentiary integrity.
 
 ## Writing a sanitization policy
 
@@ -214,7 +275,7 @@ A policy is a local JSON file. It must include:
 }
 ```
 
-`"approved": true` is deliberately required. It records that a human intentionally approved sanitization before the command can create an output.
+`"approved": true` is deliberately required. It records that a human intentionally approved sanitization before the command can create an output. The `policy init` template starts with this field set to `false` so it cannot be used without review.
 
 ### Full example
 
@@ -343,10 +404,10 @@ Cell-level value transformations preserve formatting where feasible. They can ch
 
 ## Understanding the sanitization audit
 
-The audit contains no raw workbook values. It provides:
+The CLI prints value-free progress, the local sanitized-workbook and audit paths, and a generic preservation warning if the workbook library reports unsupported features. That warning is also recorded in the audit without copying the library's potentially sensitive message. The audit contains no raw workbook values. It provides:
 
 - counts and safe locations of transformations;
-- category and action for each transformation;
+- category, action, and scope for value transformations;
 - original and sanitized worksheet row/column counts and visibility;
 - warnings about exclusions or unexpected structural changes;
 - unresolved findings from the post-sanitization scan;

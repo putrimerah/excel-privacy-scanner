@@ -18,7 +18,15 @@ from typing import Any, Iterable
 from openpyxl import load_workbook
 from openpyxl.utils.cell import column_index_from_string, coordinate_from_string
 
-from .detector import Finding, SUPPORTED_EXTENSIONS, scan_workbook
+from .detector import (
+    MATCH_PATTERNS,
+    SUPPORTED_EXTENSIONS,
+    Finding,
+    ProgressCallback,
+    ScanConfig,
+    _scan_loaded_workbook,
+    match_spans,
+)
 
 
 VALUE_ACTIONS = {"mask", "pseudonymize", "generalize", "remove"}
@@ -41,13 +49,14 @@ class SanitizationBlocked(SanitizationError):
 
 @dataclass(frozen=True)
 class PolicyRule:
-    """One category rule, optionally limited to a safe sheet ID and column."""
+    """One category rule with location selectors and a cell or match scope."""
 
     category: str
     action: str
     sheet_id: str | None = None
     worksheet: str | None = None
     column: str | None = None
+    scope: str = "cell"
 
 
 @dataclass(frozen=True)
@@ -85,6 +94,7 @@ class AuditEntry:
     source: str
     sheet_id: str | None
     location: str
+    scope: str | None = None
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -93,6 +103,7 @@ class AuditEntry:
             "source": self.source,
             "sheet_id": self.sheet_id,
             "location": self.location,
+            **({"scope": self.scope} if self.scope else {}),
         }
 
 
@@ -128,6 +139,41 @@ class SanitizationResult:
         }
 
 
+def conservative_policy() -> SanitizationPolicy:
+    """Return the explicit CLI opt-in policy for a conservative first pass.
+
+    This policy has no persistent mappings, fails closed for unmatched findings,
+    removes uncertain content and related workbook features, and still requires
+    the caller to review the audit before any sharing.
+    """
+    rules = (
+        ("personal_name", "pseudonymize"),
+        ("email_address", "pseudonymize"),
+        ("phone_number", "mask"),
+        ("nik", "generalize"),
+        ("npwp", "generalize"),
+        ("employee_identifier", "pseudonymize"),
+        ("organizational_identifier", "pseudonymize"),
+        ("internal_url", "remove"),
+        ("network_path", "remove"),
+        ("credential_or_secret", "remove"),
+        ("internal_system_reference", "remove"),
+        ("confidential_business_reference", "remove"),
+    )
+    return SanitizationPolicy(
+        rules=tuple(PolicyRule(category, action) for category, action in rules),
+        exclusions=(),
+        uncertain_action="remove",
+        unmatched_action="block",
+        formula_action="remove",
+        hyperlink_action="remove_all",
+        comment_action="remove_all",
+        metadata_action="remove_all",
+        defined_name_action="remove_all",
+        allow_structural_changes=False,
+    )
+
+
 def load_policy(path: str | Path) -> SanitizationPolicy:
     """Load a local JSON policy and require an explicit approval flag."""
     try:
@@ -157,7 +203,10 @@ def load_policy(path: str | Path) -> SanitizationPolicy:
             raise PolicyError("A rule may use sheet_id or worksheet, not both.")
         if column and not _valid_column_reference(column):
             raise PolicyError("Rule column must be an Excel column letter or a header label.")
-        rules.append(PolicyRule(category, action, sheet_id, worksheet, column))
+        scope = item.get("scope", "cell")
+        if scope not in ("cell", "match") or (scope == "match" and category not in MATCH_PATTERNS):
+            raise PolicyError("Match scope is only supported for email, phone, NIK, and NPWP rules.")
+        rules.append(PolicyRule(category, action, sheet_id, worksheet, column, scope))
 
     exclusions_document = document.get("exclusions", [])
     if not isinstance(exclusions_document, list):
@@ -219,6 +268,7 @@ def sanitize_workbook(
     input_path: str | Path,
     output_path: str | Path,
     policy: SanitizationPolicy,
+    progress: ProgressCallback | None = None,
 ) -> SanitizationResult:
     """Create a sanitized copy, rescan it, and return value-free audit metadata.
 
@@ -228,8 +278,7 @@ def sanitize_workbook(
     source = Path(input_path)
     destination = Path(output_path)
     _validate_paths(source, destination)
-    before_scan = scan_workbook(source)
-
+    _notify(progress, "Opening source workbook for copy-based sanitization.")
     workbook = load_workbook(
         source,
         read_only=False,
@@ -238,6 +287,8 @@ def sanitize_workbook(
     )
     temporary_path: Path | None = None
     try:
+        _notify(progress, "Starting pre-sanitization privacy scan.")
+        before_scan = _scan_loaded_workbook(workbook, source.suffix.lower(), ScanConfig(), progress)
         stable_sheet_ids = {id(worksheet): f"worksheet-{index:03d}" for index, worksheet in enumerate(workbook.worksheets, 1)}
         original_structure = _structure_snapshot(workbook, stable_sheet_ids)
         sheet_lookup = {f"worksheet-{index:03d}": worksheet for index, worksheet in enumerate(workbook.worksheets, 1)}
@@ -248,7 +299,8 @@ def sanitize_workbook(
         pseudonyms: dict[tuple[str, str], str] = {}
         counters: defaultdict[str, int] = defaultdict(int)
 
-        _apply_finding_actions(
+        _notify(progress, "Applying approved value and content transformations.")
+        generated_cells = _apply_finding_actions(
             workbook,
             before_scan.findings,
             policy,
@@ -259,10 +311,19 @@ def sanitize_workbook(
             transformations,
             warnings,
         )
+        _notify(progress, "Applying approved worksheet, row, and column exclusions.")
         _apply_structural_exclusions(workbook, policy, sheet_lookup, transformations, warnings)
+        _notify(progress, "Removing approved workbook-level content.")
         _remove_all_requested_content(workbook, policy, transformations)
         sanitized_structure = _structure_snapshot(workbook, stable_sheet_ids)
+        output_sheet_ids = {id(sheet): f"worksheet-{index:03d}" for index, sheet in enumerate(workbook.worksheets, 1)}
+        generated_values = {
+            (output_sheet_ids[id(cell.parent)], cell.coordinate): value
+            for cell, value in generated_cells.items()
+            if id(cell.parent) in output_sheet_ids and cell.parent[cell.coordinate] is cell
+        }
 
+        _notify(progress, "Saving a separate sanitized workbook copy locally.")
         temporary_path = _temporary_output_path(destination)
         workbook.save(temporary_path)
     except Exception:
@@ -274,15 +335,23 @@ def sanitize_workbook(
 
     try:
         # Confirm the saved copy is readable before it replaces a requested output.
-        post_scan = scan_workbook(temporary_path)
-        unresolved = _unresolved_findings(post_scan.findings, transformations, policy)
+        _notify(progress, "Running post-sanitization validation scan.")
+        saved_workbook = load_workbook(temporary_path, data_only=False)
+        try:
+            post_scan = _scan_loaded_workbook(
+                saved_workbook, destination.suffix.lower(), ScanConfig(), progress, generated_values=generated_values
+            )
+        finally:
+            saved_workbook.close()
+        unresolved = [finding for finding in post_scan.findings if finding.source != "column_header"]
         validation_passed = not unresolved
+        _notify(progress, "Comparing workbook structure and validation findings.")
         if unresolved:
             warnings.append("Post-sanitization scanning found unresolved privacy risks requiring manual review.")
         warnings.extend(_compare_structure(original_structure, sanitized_structure, policy))
         os.replace(temporary_path, destination)
         temporary_path = None
-        return SanitizationResult(
+        result = SanitizationResult(
             sanitized_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
             workbook_type=destination.suffix.lower(),
             transformations=tuple(transformations),
@@ -292,9 +361,17 @@ def sanitize_workbook(
             unresolved_findings=tuple(unresolved),
             validation_passed=validation_passed,
         )
+        _notify(progress, "Sanitization and validation completed locally.")
+        return result
     finally:
         if temporary_path is not None:
             temporary_path.unlink(missing_ok=True)
+
+
+def _notify(progress: ProgressCallback | None, message: str) -> None:
+    """Emit progress messages that contain no workbook content."""
+    if progress:
+        progress(message)
 
 
 def write_audit_report(result: SanitizationResult, output_workbook: str | Path) -> tuple[Path, Path]:
@@ -319,20 +396,23 @@ def _apply_finding_actions(
     counters: defaultdict[str, int],
     transformations: list[AuditEntry],
     warnings: list[str],
-) -> None:
+) -> dict[Any, str]:
     """Apply only approved rules; block on unknown sensitive content by default."""
-    processed_cells: set[tuple[str, str, str]] = set()
+    cell_actions: defaultdict[tuple[str, str], list[tuple[Finding, str, str]]] = defaultdict(list)
     for finding in findings:
         if finding.source == "column_header":
             continue  # Headers are retained by design; their labels contain no matched value.
         worksheet = sheet_lookup.get(finding.sheet_id) if finding.sheet_id else None
         if _finding_is_excluded(finding, excluded):
             continue
-        action = _matching_action(policy, finding, worksheet)
+        rule = _matching_rule(policy, finding, worksheet)
+        action = rule.action if rule else None
+        scope = rule.scope if rule else "cell"
         if finding.manual_review and policy.uncertain_action != "allow":
             if policy.uncertain_action == "block":
                 raise SanitizationBlocked("Manual-review finding requires an explicit conservative policy action.")
             action = "remove"
+            scope = "cell"
         if action is None:
             if policy.unmatched_action == "block":
                 raise SanitizationBlocked("Sensitive content is not covered by the approved policy.")
@@ -369,13 +449,77 @@ def _apply_finding_actions(
         if finding.source != "cell_value" or worksheet is None:
             raise SanitizationBlocked("An unsupported sensitive workbook feature requires manual handling.")
 
-        key = (finding.sheet_id or "", finding.location, finding.category)
-        if key in processed_cells:
-            continue
-        cell = worksheet[finding.location]
-        cell.value = _transform_value(cell.value, finding.category, action, pseudonyms, counters)
-        processed_cells.add(key)
-        transformations.append(_entry(finding, action))
+        cell_actions[finding.sheet_id, finding.location].append((finding, action, scope))
+
+    generated_cells = {}
+    for (sheet_id, location), actions in cell_actions.items():
+        cell = sheet_lookup[sheet_id][location]
+        if _apply_cell_actions(cell, actions, pseudonyms, counters, transformations) and isinstance(cell.value, str):
+            generated_cells[cell] = cell.value
+    return generated_cells
+
+
+def _apply_cell_actions(
+    cell: Any,
+    actions: list[tuple[Finding, str, str]],
+    pseudonyms: dict[tuple[str, str], str],
+    counters: defaultdict[str, int],
+    transformations: list[AuditEntry],
+) -> bool:
+    """Transform the original once per cell. Return whether the entire value was replaced."""
+    value = cell.value
+    spans = []
+    whole_cell = []
+    for finding, action, scope in actions:
+        matches = (
+            match_spans(value, finding.category)
+            if scope == "match" and isinstance(value, str) and not finding.context_only
+            else ()
+        )
+        if matches:
+            spans.extend((start, end, finding, action) for start, end in matches)
+        else:
+            whole_cell.append((finding, action))
+
+    if whole_cell:
+        precedence = {"pseudonymize": 0, "mask": 1, "generalize": 2, "remove": 3}
+        finding, action = max(whole_cell, key=lambda item: precedence[item[1]])
+        cell.value = _transform_value(value, finding.category, action, pseudonyms, counters)
+        transformations.append(_entry(finding, action, "cell"))
+        return True
+
+    parts = []
+    cursor = 0
+    ordered = iter(sorted(spans, key=lambda span: (span[0], span[1])))
+    span = next(ordered, None)
+    recorded = set()
+    while span is not None:
+        start, end, finding, action = span
+        following = next(ordered, None)
+        overlap = following is not None and following[0] < end
+        while following is not None and following[0] < end:
+            end = max(end, following[1])
+            following = next(ordered, None)
+        parts.append(value[cursor:start])
+        if overlap:
+            parts.append("[REDACTED]")
+            recorded.add(AuditEntry(
+                "overlapping_identifiers", "mask", finding.source, finding.sheet_id, finding.location, "match"
+            ))
+        else:
+            parts.append(_transform_value(value[start:end], finding.category, action, pseudonyms, counters) or "")
+            recorded.add(_entry(finding, action, "match"))
+        cursor = end
+        span = following
+    parts.append(value[cursor:])
+    replacement = "".join(parts)
+    if len(replacement) > 32_767:
+        raise SanitizationBlocked("Redaction would exceed Excel's cell text limit and truncate evidence.")
+    cell.value = replacement or None
+    if cell.value is not None:
+        cell.data_type = "s"  # Redaction can expose a leading '=' in originally literal text.
+    transformations.extend(sorted(recorded, key=lambda entry: (entry.category, entry.action)))
+    return False
 
 
 def _apply_related_content_action(
@@ -476,7 +620,7 @@ def _apply_structural_exclusions(
         warnings.append("Row or column deletion can affect formulas, names, tables, and external references; manual review is required.")
 
 
-def _matching_action(policy: SanitizationPolicy, finding: Finding, worksheet: Any | None) -> str | None:
+def _matching_rule(policy: SanitizationPolicy, finding: Finding, worksheet: Any | None) -> PolicyRule | None:
     for rule in policy.rules:
         if rule.category != finding.category:
             continue
@@ -487,7 +631,7 @@ def _matching_action(policy: SanitizationPolicy, finding: Finding, worksheet: An
         if rule.column:
             if worksheet is None or not _finding_in_column(finding, worksheet, rule.column):
                 continue
-        return rule.action
+        return rule
     return None
 
 
@@ -591,8 +735,8 @@ def _optional_string(value: object) -> str | None:
     return value
 
 
-def _entry(finding: Finding, action: str) -> AuditEntry:
-    return AuditEntry(finding.category, action, finding.source, finding.sheet_id, finding.location)
+def _entry(finding: Finding, action: str, scope: str | None = None) -> AuditEntry:
+    return AuditEntry(finding.category, action, finding.source, finding.sheet_id, finding.location, scope)
 
 
 def _validate_paths(source: Path, destination: Path) -> None:
@@ -640,37 +784,6 @@ def _compare_structure(
     return ["Workbook structure changed unexpectedly; manually review the sanitized copy before any use."]
 
 
-def _unresolved_findings(
-    findings: Iterable[Finding], transformations: Iterable[AuditEntry], policy: SanitizationPolicy
-) -> list[Finding]:
-    transformed_locations = {
-        (entry.sheet_id, entry.location)
-        for entry in transformations
-        if entry.action in VALUE_ACTIONS and entry.source in {"cell_value", "formula"}
-    }
-    transformed_categories_by_sheet = {
-        (entry.sheet_id, entry.category)
-        for entry in transformations
-        if entry.action in VALUE_ACTIONS and entry.source in {"cell_value", "formula"}
-    }
-    unresolved: list[Finding] = []
-    for finding in findings:
-        if finding.source == "column_header":
-            continue
-        if (finding.sheet_id, finding.location) in transformed_locations:
-            # Context-only re-detection of a generated pseudonym is not evidence
-            # that the original value remains. Other locations still remain visible.
-            continue
-        if policy.exclusions and any(category == finding.category for _, category in transformed_categories_by_sheet):
-            # Structural deletion changes safe worksheet IDs and coordinates.
-            # Pre-save actions and the post-save structure comparison remain in
-            # the audit for mandatory review.
-            continue
-        if finding.manual_review or _matching_action(policy, finding, None) is not None:
-            unresolved.append(finding)
-    return unresolved
-
-
 def _render_audit_markdown(result: SanitizationResult) -> str:
     lines = [
         "# Excel Sanitization Audit",
@@ -688,9 +801,9 @@ def _render_audit_markdown(result: SanitizationResult) -> str:
         "",
     ]
     if result.transformations:
-        lines.extend(["| Worksheet | Location | Source | Category | Action |", "| --- | --- | --- | --- | --- |"])
+        lines.extend(["| Worksheet | Location | Source | Category | Action | Scope |", "| --- | --- | --- | --- | --- | --- |"])
         for entry in result.transformations:
-            lines.append(f"| {entry.sheet_id or 'workbook'} | {entry.location} | {entry.source} | {entry.category} | {entry.action} |")
+            lines.append(f"| {entry.sheet_id or 'workbook'} | {entry.location} | {entry.source} | {entry.category} | {entry.action} | {entry.scope or '—'} |")
     else:
         lines.append("No transformations were recorded.")
     lines.extend(["", "## Unresolved privacy risks", ""])

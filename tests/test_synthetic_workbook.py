@@ -143,8 +143,8 @@ def test_custom_rule_and_cli_write_both_report_formats(tmp_path, capsys):
     )
     assert "synthetic_project_code" in result.category_counts
 
-    output_path = tmp_path / "cli-report.json"
-    assert main(["scan", "--input", str(workbook_path), "--output", str(output_path)]) == 0
+    output_path = tmp_path / "synthetic-privacy-report.json"
+    assert main(["scan", "--input", str(workbook_path)]) == 0
     assert output_path.is_file()
     assert output_path.with_suffix(".md").is_file()
     assert "Scan complete" in capsys.readouterr().out

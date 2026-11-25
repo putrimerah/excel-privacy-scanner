@@ -19,6 +19,7 @@ from openpyxl import load_workbook
 SUPPORTED_EXTENSIONS = {".xlsx", ".xlsm", ".xltx", ".xltm"}
 SEVERITY_ORDER = {"low": 0, "medium": 1, "high": 2, "critical": 3}
 CONFIDENCE_ORDER = {"low": 0, "medium": 1, "high": 2}
+ProgressCallback = Callable[[str], None]
 
 
 @dataclass(frozen=True)
@@ -53,6 +54,7 @@ class Finding:
     recommended_action: str
     sheet_id: str | None = None
     manual_review: bool = False
+    context_only: bool = False
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -64,6 +66,7 @@ class Finding:
             "source": self.source,
             "recommended_action": self.recommended_action,
             "manual_review": self.manual_review,
+            "context_only": self.context_only,
         }
 
 
@@ -118,19 +121,25 @@ class ScanResult:
 
 # Regexes deliberately favor conservative matches. They run only in process and
 # matches are converted immediately to metadata-only findings.
-EMAIL_RE = re.compile(r"(?<![\w.+-])[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}(?![\w.-])", re.I)
+EMAIL_RE = re.compile(r"(?<![\w.+-])[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}(?![\w-]|\.[\w.-])", re.I)
 NIK_RE = re.compile(r"(?<!\d)(?:\d[ -]?){15}\d(?!\d)")
 NPWP_FORMATTED_RE = re.compile(r"(?<!\d)\d{2}\.\d{3}\.\d{3}\.\d-\d{3}\.\d{3}(?!\d)")
 NPWP_PLAIN_RE = re.compile(r"(?<!\d)\d{15}(?!\d)")
 PHONE_RE = re.compile(
     r"(?<!\d)(?:\+62|62|0)[\s().-]*(?:\d[\s().-]*){7,13}\d(?!\d)"
 )
+MATCH_PATTERNS = {
+    "nik": (NIK_RE,),
+    "npwp": (NPWP_FORMATTED_RE, NPWP_PLAIN_RE),
+    "email_address": (EMAIL_RE,),
+    "phone_number": (PHONE_RE,),
+}
 SHAREPOINT_URL_RE = re.compile(r"(?:https?://|www\.)[^\s<>\"']*sharepoint[^\s<>\"']*", re.I)
 INTERNAL_URL_RE = re.compile(
     r"https?://(?:[a-z0-9-]+\.)*(?:local|internal|intranet|corp|lan)(?:[:/][^\s<>\"']*)?",
     re.I,
 )
-NETWORK_PATH_RE = re.compile(r"(?:\\\\|//)[^\\/\s]+[\\/][^\s<>\"']+|file://[^\s<>\"']+", re.I)
+NETWORK_PATH_RE = re.compile(r"(?:\\\\|(?<!:)//)[^\\/\s]+[\\/][^\s<>\"']+|file://[^\s<>\"']+", re.I)
 CREDENTIAL_RE = re.compile(
     r"\b(?:password|passwd|pwd|api[ _-]?key|secret|access[ _-]?token|auth(?:entication)?[ _-]?token)\b\s*(?:=|:|is\b)",
     re.I,
@@ -167,7 +176,11 @@ LIMITATIONS = (
 )
 
 
-def scan_workbook(path: str | Path, config: ScanConfig | None = None) -> ScanResult:
+def scan_workbook(
+    path: str | Path,
+    config: ScanConfig | None = None,
+    progress: ProgressCallback | None = None,
+) -> ScanResult:
     """Inspect a supported workbook locally without modifying it.
 
     The returned result intentionally excludes the input path, worksheet titles,
@@ -183,6 +196,7 @@ def scan_workbook(path: str | Path, config: ScanConfig | None = None) -> ScanRes
     if active_config.header_rows < 0:
         raise ValueError("header_rows must not be negative.")
 
+    _notify(progress, "Opening workbook locally.")
     workbook = load_workbook(
         filename=workbook_path,
         read_only=False,
@@ -190,12 +204,19 @@ def scan_workbook(path: str | Path, config: ScanConfig | None = None) -> ScanRes
         keep_vba=workbook_path.suffix.lower() in {".xlsm", ".xltm"},
     )
     try:
-        return _scan_loaded_workbook(workbook, workbook_path.suffix.lower(), active_config)
+        return _scan_loaded_workbook(workbook, workbook_path.suffix.lower(), active_config, progress)
     finally:
         workbook.close()
 
 
-def _scan_loaded_workbook(workbook: object, workbook_type: str, config: ScanConfig) -> ScanResult:
+def _scan_loaded_workbook(
+    workbook: object,
+    workbook_type: str,
+    config: ScanConfig,
+    progress: ProgressCallback | None = None,
+    *,
+    generated_values: dict[tuple[str, str], str] | None = None,
+) -> ScanResult:
     findings: dict[tuple[str, str | None, str, str], Finding] = {}
     compiled_custom_rules = [
         (rule, re.compile(rule.pattern, re.IGNORECASE)) for rule in config.custom_rules
@@ -219,22 +240,29 @@ def _scan_loaded_workbook(workbook: object, workbook_type: str, config: ScanConf
         ):
             findings[key] = finding
 
+    worksheet_total = len(workbook.worksheets)
     for sheet_number, worksheet in enumerate(workbook.worksheets, start=1):
         sheet_id = f"worksheet-{sheet_number:03d}"
+        _notify(progress, f"Scanning {sheet_id} ({sheet_number}/{worksheet_total}).")
         contexts = _scan_headers(worksheet, sheet_id, config.header_rows, add_finding)
 
         for row in worksheet.iter_rows():
             for cell in row:
                 if cell.value is not None:
                     source = "formula" if cell.data_type == "f" else "cell_value"
+                    is_header = cell.row <= config.header_rows
+                    generated = generated_values is not None and cell.value == generated_values.get(
+                        (sheet_id, cell.coordinate)
+                    )
                     _scan_text(
                         text=_as_text(cell.value),
                         sheet_id=sheet_id,
                         location=cell.coordinate,
                         source=source,
-                        contexts=contexts.get(cell.column, ()),
+                        contexts=() if is_header or generated else contexts.get(cell.column, ()),
                         custom_rules=compiled_custom_rules,
                         add_finding=add_finding,
+                        patterns_only=is_header and source != "formula",
                     )
                 if cell.comment and cell.comment.text:
                     _scan_text(
@@ -259,6 +287,7 @@ def _scan_loaded_workbook(workbook: object, workbook_type: str, config: ScanConf
                             add_finding=add_finding,
                         )
 
+    _notify(progress, "Scanning workbook metadata and defined names.")
     _scan_workbook_metadata(workbook, compiled_custom_rules, add_finding)
     ordered_findings = tuple(
         sorted(
@@ -283,7 +312,7 @@ def _scan_loaded_workbook(workbook: object, workbook_type: str, config: ScanConf
         for number, worksheet in enumerate(workbook.worksheets, start=1)
     )
     category_counts = Counter(finding.category for finding in ordered_findings)
-    return ScanResult(
+    result = ScanResult(
         scanned_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
         workbook_type=workbook_type,
         worksheet_count=len(workbook.worksheets),
@@ -293,6 +322,8 @@ def _scan_loaded_workbook(workbook: object, workbook_type: str, config: ScanConf
         manual_review_count=sum(finding.manual_review for finding in ordered_findings),
         limitations=LIMITATIONS,
     )
+    _notify(progress, "Local scan completed.")
+    return result
 
 
 def _scan_headers(
@@ -335,6 +366,7 @@ def _scan_text(
     contexts: Iterable[str],
     custom_rules: Iterable[tuple[Rule, Pattern[str]]],
     add_finding: Callable[[Finding], None],
+    patterns_only: bool = False,
 ) -> None:
     """Convert local matches to value-free findings."""
     if not text:
@@ -346,6 +378,8 @@ def _scan_text(
         confidence: str,
         action: str,
         manual_review: bool = False,
+        *,
+        context_only: bool = False,
     ) -> None:
         add_finding(
             Finding(
@@ -357,17 +391,18 @@ def _scan_text(
                 source=source,
                 recommended_action=action,
                 manual_review=manual_review,
+                context_only=context_only,
             )
         )
 
     # Specific numeric identifiers are evaluated before telephone numbers.
-    if NIK_RE.search(text):
+    if match_spans(text, "nik"):
         add("nik", "high", "high", "Redact, tokenize, or remove the national identifier.")
-    if NPWP_FORMATTED_RE.search(text) or NPWP_PLAIN_RE.search(text):
+    if match_spans(text, "npwp"):
         add("npwp", "high", "high", "Redact, tokenize, or remove the tax identifier.")
-    if EMAIL_RE.search(text):
+    if match_spans(text, "email_address"):
         add("email_address", "medium", "high", "Redact, pseudonymize, or remove the email address.")
-    if _contains_phone_number(text):
+    if match_spans(text, "phone_number"):
         add("phone_number", "medium", "high", "Redact, pseudonymize, or remove the phone number.")
     if SHAREPOINT_URL_RE.search(text) or INTERNAL_URL_RE.search(text):
         add("internal_url", "medium", "high", "Remove or replace the internal URL.")
@@ -375,22 +410,22 @@ def _scan_text(
         add("network_path", "medium", "high", "Remove or replace the network path.")
     if CREDENTIAL_RE.search(text) or BEARER_RE.search(text):
         add("credential_or_secret", "critical", "high", "Remove and rotate the credential or secret immediately.")
-    if SYSTEM_REFERENCE_RE.search(text):
+    if not patterns_only and SYSTEM_REFERENCE_RE.search(text):
         add("internal_system_reference", "low", "low", "Review whether the system reference is confidential.", True)
-    if BUSINESS_REFERENCE_RE.search(text) or UNCERTAIN_TEXT_RE.search(text):
+    if not patterns_only and (BUSINESS_REFERENCE_RE.search(text) or UNCERTAIN_TEXT_RE.search(text)):
         add("confidential_business_reference", "low", "low", "Manually review and redact if the reference is confidential.", True)
 
     for category in contexts:
         if category == "personal_name" and _looks_like_name(text):
-            add("personal_name", "medium", "medium", "Pseudonymize or remove the personal name.")
+            add("personal_name", "medium", "medium", "Pseudonymize or remove the personal name.", context_only=True)
         elif category in {"nik", "npwp"}:
-            add(category, "high", "medium", "Verify and redact or remove this identifier.", True)
+            add(category, "high", "medium", "Verify and redact or remove this identifier.", True, context_only=True)
         elif category in {"employee_identifier", "organizational_identifier"}:
-            add(category, "medium", "medium", "Pseudonymize or remove the identifier.")
+            add(category, "medium", "medium", "Pseudonymize or remove the identifier.", context_only=True)
         elif category == "credential_or_secret":
-            add(category, "critical", "high", "Remove and rotate the credential or secret immediately.")
+            add(category, "critical", "high", "Remove and rotate the credential or secret immediately.", context_only=True)
         elif category == "internal_system_reference":
-            add(category, "low", "low", "Review whether the system reference is confidential.", True)
+            add(category, "low", "low", "Review whether the system reference is confidential.", True, context_only=True)
 
     for rule, pattern in custom_rules:
         if pattern.search(text):
@@ -461,18 +496,25 @@ def _scan_workbook_metadata(
         )
 
 
-def _contains_phone_number(text: str) -> bool:
-    """Exclude identifier-sized digit runs from the deliberately broad phone pattern."""
-    for match in PHONE_RE.finditer(text):
-        digits = re.sub(r"\D", "", match.group())
-        if 8 <= len(digits) <= 15:
-            return True
-    return False
+def match_spans(text: str, category: str) -> tuple[tuple[int, int], ...]:
+    """Locate precise matches in memory for rules that can preserve surrounding text."""
+    return tuple(
+        match.span()
+        for pattern in MATCH_PATTERNS.get(category, ())
+        for match in pattern.finditer(text)
+        if category != "phone_number" or 8 <= len(re.sub(r"\D", "", match.group())) <= 15
+    )
 
 
 def _looks_like_name(text: str) -> bool:
     candidate = text.strip()
     return bool(re.fullmatch(r"[A-Za-zÀ-ÖØ-öø-ÿ][A-Za-zÀ-ÖØ-öø-ÿ .'-]{1,79}", candidate))
+
+
+def _notify(progress: ProgressCallback | None, message: str) -> None:
+    """Emit safe progress text only; callers never receive workbook content."""
+    if progress:
+        progress(message)
 
 
 def _as_text(value: object) -> str:

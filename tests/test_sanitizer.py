@@ -195,15 +195,40 @@ def test_unapproved_policy_and_sensitive_formula_without_formula_removal_are_blo
     assert not output.exists()
 
 
+def test_policy_init_creates_an_unapproved_template(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+
+    assert main(["policy", "init"]) == 0
+    template = json.loads((tmp_path / "sanitization-policy.json").read_text(encoding="utf-8"))
+    assert template["version"] == 1
+    assert template["approved"] is False
+    assert template["unmatched_action"] == "block"
+    assert "Review it" in capsys.readouterr().out
+
+
+def test_cli_can_explicitly_use_the_conservative_policy(tmp_path, capsys):
+    source = tmp_path / "source.xlsx"
+    output = tmp_path / "source-sanitized.xlsx"
+    _create_sanitization_workbook(source)
+
+    assert main(["sanitize", "--input", str(source), "--use-conservative-policy"]) == 0
+    assert output.is_file()
+    assert output.with_suffix(".audit.json").is_file()
+    assert "Manual review is still required" in capsys.readouterr().out
+
+
 def test_cli_requires_a_local_approved_policy_and_writes_audit(tmp_path, capsys):
     source = tmp_path / "source.xlsx"
-    output = tmp_path / "sanitized.xlsx"
+    output = tmp_path / "source-sanitized.xlsx"
     policy_path = tmp_path / "policy.json"
     _create_sanitization_workbook(source)
     _write_policy(policy_path)
 
-    assert main(["sanitize", "--input", str(source), "--policy", str(policy_path), "--output", str(output)]) == 0
+    assert main(["sanitize", "--input", str(source), "--policy", str(policy_path)]) == 0
     assert output.is_file()
     assert output.with_suffix(".audit.json").is_file()
     assert output.with_suffix(".audit.md").is_file()
-    assert "Manual review is still required" in capsys.readouterr().out
+    terminal_output = capsys.readouterr().out
+    assert str(output) in terminal_output
+    assert str(output.with_suffix(".audit.json")) in terminal_output
+    assert "Manual review is still required" in terminal_output
