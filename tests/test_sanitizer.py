@@ -217,6 +217,15 @@ def test_cli_can_explicitly_use_the_conservative_policy(tmp_path, capsys):
     assert "Manual review is still required" in capsys.readouterr().out
 
 
+def test_cli_reports_a_value_free_error_for_a_missing_direct_input(tmp_path, capsys):
+    missing = tmp_path / "missing.xlsx"
+
+    assert main(["sanitize", "--input", str(missing), "--use-conservative-policy"]) == 2
+    error = capsys.readouterr().err
+    assert "Input workbook was not found" in error
+    assert str(missing) not in error
+
+
 def test_cli_requires_a_local_approved_policy_and_writes_audit(tmp_path, capsys):
     source = tmp_path / "source.xlsx"
     output = tmp_path / "source-sanitized.xlsx"
@@ -232,3 +241,64 @@ def test_cli_requires_a_local_approved_policy_and_writes_audit(tmp_path, capsys)
     assert str(output) in terminal_output
     assert str(output.with_suffix(".audit.json")) in terminal_output
     assert "Manual review is still required" in terminal_output
+
+
+@pytest.mark.parametrize("include_invalid", [False, True])
+def test_batch_sanitizes_direct_xlsx_files(tmp_path, capsys, include_invalid):
+    first = tmp_path / "first.xlsx"
+    last = tmp_path / "last.XLSX"
+    for source in (first, last):
+        _create_sanitization_workbook(source)
+    originals = {source: source.read_bytes() for source in (first, last)}
+    if include_invalid:
+        (tmp_path / "invalid.xlsx").write_text("synthetic invalid workbook", encoding="utf-8")
+    (tmp_path / "~$locked.xlsx").touch()
+    (tmp_path / "ignored.xlsm").touch()
+    nested = tmp_path / "nested"
+    nested.mkdir()
+    (nested / "ignored.xlsx").touch()
+    policy = tmp_path / "policy.json"
+    _write_policy(policy)
+
+    assert main(["sanitize", "--input-dir", str(tmp_path), "--policy", str(policy)]) == (2 if include_invalid else 0)
+
+    output_dir = tmp_path / "sanitized"
+    assert {path.name for path in output_dir.iterdir()} == {
+        "first-sanitized.xlsx", "first-sanitized.audit.json", "first-sanitized.audit.md",
+        "last-sanitized.XLSX", "last-sanitized.audit.json", "last-sanitized.audit.md",
+    }
+    for source, original in originals.items():
+        assert source.read_bytes() == original
+        sanitized = load_workbook(output_dir / f"{source.stem}-sanitized{source.suffix}")
+        try:
+            assert sanitized.active["B2"].value == "EMAIL_ADDRESS-0001"
+        finally:
+            sanitized.close()
+    output = capsys.readouterr()
+    assert f"Validated: 2; unresolved risks: 0; blocked or failed: {int(include_invalid)}" in output.out
+    assert ("Workbook sanitization failed safely" in output.err) == include_invalid
+    assert "synthetic invalid workbook" not in output.err
+
+
+def test_batch_keeps_existing_artifacts_and_writes_remaining_workbooks(tmp_path, capsys):
+    source_dir = tmp_path / "sources"
+    output_dir = tmp_path / "results"
+    source_dir.mkdir()
+    output_dir.mkdir()
+    _create_sanitization_workbook(source_dir / "existing.xlsx")
+    _create_sanitization_workbook(source_dir / "new.xlsx")
+    # A conflict on the second audit exercises cleanup after partial publication.
+    existing_audit = output_dir / "existing-sanitized.audit.md"
+    existing_audit.write_text("previous audit", encoding="utf-8")
+
+    assert main([
+        "sanitize", "--input-dir", str(source_dir), "--use-conservative-policy", "--output", str(output_dir),
+    ]) == 2
+    assert existing_audit.read_text(encoding="utf-8") == "previous audit"
+    assert {path.name for path in output_dir.iterdir()} == {
+        existing_audit.name,
+        "new-sanitized.xlsx",
+        "new-sanitized.audit.json",
+        "new-sanitized.audit.md",
+    }
+    assert "An output workbook or audit already exists" in capsys.readouterr().err

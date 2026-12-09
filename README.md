@@ -75,7 +75,7 @@ Supported value transformations are:
 | `generalize` | Replaces a value with a category-level marker | NIK, NPWP, phone, and other values where only type matters |
 | `remove` | Clears the cell value | Credentials, URLs, internal paths, and unnecessary sensitive content |
 
-Pseudonym mappings exist only in process memory for the current command. They are not written to a mapping file, report, or workbook metadata.
+Pseudonym mappings exist only in process memory while each workbook is being processed. They are not written to a mapping file, report, or workbook metadata.
 
 ## Requirements and installation
 
@@ -222,6 +222,20 @@ The output must have the same OOXML extension as the input and must be a differe
 /local/path/to/workbook-sanitized.audit.json
 /local/path/to/workbook-sanitized.audit.md
 ```
+
+### Sanitize a folder
+
+```bash
+python scanner.py sanitize \
+  --input-dir "/local/path/to/workbooks" \
+  --policy "/local/path/to/policy.json"
+```
+
+The command applies the same approved policy to each `.xlsx` file directly in the folder. It accepts uppercase extensions and skips Excel lock files whose names start with `~$`. To use the built-in policy, replace `--policy` and its path with `--use-conservative-policy`.
+
+Each sanitized copy and its two audits go in the `sanitized` subfolder by default. Use `--output "/local/path/to/results"` to select a different output directory. Batch output requires a filesystem that supports hard links, which the command uses to preserve existing output workbooks and audits.
+
+The batch continues after an individual workbook is blocked or fails. The summary reports how many copies passed validation, had unresolved risks, or were blocked or failed. Exit code `2` indicates a blocked or failed workbook or an input folder with no matching workbooks. Exit code `1` indicates unresolved risks with no blocked or failed workbooks. Exit code `0` means all output copies passed rule-based validation. Manually review each copy and its audit before sharing.
 
 ### Quick conservative first pass
 

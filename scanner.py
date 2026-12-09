@@ -4,12 +4,18 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 import json
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
+from typing import TYPE_CHECKING
 import warnings
+
+if TYPE_CHECKING:
+    from privacy_scanner.sanitizer import SanitizationPolicy
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -30,7 +36,9 @@ def build_parser() -> argparse.ArgumentParser:
         "sanitize",
         help="create a separate sanitized copy using an explicitly approved local policy",
     )
-    sanitize_parser.add_argument("--input", required=True, help="local source workbook; it is never modified")
+    sanitize_input = sanitize_parser.add_mutually_exclusive_group(required=True)
+    sanitize_input.add_argument("--input", help="local source workbook; it is never modified")
+    sanitize_input.add_argument("--input-dir", help="local directory of .xlsx workbooks, without recursion")
     sanitize_policy = sanitize_parser.add_mutually_exclusive_group(required=True)
     sanitize_policy.add_argument("--policy", help="local approved JSON sanitization policy")
     sanitize_policy.add_argument(
@@ -40,7 +48,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sanitize_parser.add_argument(
         "--output",
-        help="new local sanitized workbook path; defaults beside the input workbook",
+        help="sanitized workbook path, or directory with --input-dir (default: INPUT_DIR/sanitized)",
     )
 
     policy_parser = subcommands.add_parser("policy", help="create a local sanitization-policy template")
@@ -63,10 +71,9 @@ def _default_scan_output(input_path: str) -> str:
     return str(source.with_name(f"{source.stem}-privacy-report.json"))
 
 
-def _default_sanitized_output(input_path: str) -> str:
+def _default_sanitized_output(source: Path) -> Path:
     """Build a distinct, same-extension output path without touching the source."""
-    source = Path(input_path)
-    return str(source.with_name(f"{source.stem}-sanitized{source.suffix}"))
+    return source.with_name(f"{source.stem}-sanitized{source.suffix}")
 
 
 def _policy_template(evidence: bool = False) -> dict[str, object]:
@@ -144,39 +151,59 @@ def _scan(input_path: str, output_path: str) -> int:
     return 0
 
 
-def _sanitize(
-    input_path: str,
-    policy_path: str | None,
-    output_path: str,
-    use_conservative_policy: bool = False,
-) -> int:
-    from privacy_scanner.sanitizer import SanitizationBlocked, conservative_policy, load_policy, sanitize_workbook, write_audit_report
-
-    policy = conservative_policy() if use_conservative_policy else load_policy(policy_path or "")
-    print("Starting local sanitization. The source workbook will not be modified.")
-    with warnings.catch_warnings(record=True) as library_warnings:
-        warnings.simplefilter("always", UserWarning)
-        try:
-            result = sanitize_workbook(input_path, output_path, policy, progress=_progress)
-        except SanitizationBlocked as exc:
-            print(f"Sanitization blocked. {exc} Use the local scan report to identify items for review.", file=sys.stderr)
-            return 2
-    if library_warnings:
-        result = replace(
-            result,
-            warnings=tuple(
-                dict.fromkeys(
-                    (*result.warnings, "One or more unsupported workbook features may not have been preserved; manually inspect the sanitized copy.")
-                )
-            ),
+@contextmanager
+def _stage_batch_output(destination: Path) -> Iterator[Path]:
+    """Publish a workbook and its audits without overwriting existing files."""
+    with TemporaryDirectory(dir=destination.parent) as temporary_dir:
+        staged_workbook = Path(temporary_dir) / destination.name
+        yield staged_workbook
+        # Publish the workbook last so a visible copy always has both audits.
+        staged_files = (
+            staged_workbook.with_suffix(".audit.json"),
+            staged_workbook.with_suffix(".audit.md"),
+            staged_workbook,
         )
-        print("[warning] Unsupported workbook features may not have been preserved. Review the audit and sanitized copy.")
-    print("Writing value-free local sanitization audit reports.")
-    audit_json_path, audit_markdown_path = write_audit_report(result, output_path)
+        published = []
+        try:
+            for staged in staged_files:
+                output = destination.parent / staged.name
+                output.hardlink_to(staged)
+                published.append(output)
+        except OSError:
+            for output in published:
+                output.unlink(missing_ok=True)
+            raise
+
+
+def _sanitize(input_path: Path, output_path: Path, policy: SanitizationPolicy, *, batch: bool = False) -> int:
+    from privacy_scanner.sanitizer import SanitizationBlocked, sanitize_workbook, write_audit_report
+
+    print("Starting local sanitization. The source workbook will not be modified.")
+    output_context = _stage_batch_output(output_path) if batch else nullcontext(output_path)
+    try:
+        with output_context as workbook_path:
+            with warnings.catch_warnings(record=True) as library_warnings:
+                warnings.simplefilter("always", UserWarning)
+                result = sanitize_workbook(input_path, workbook_path, policy, progress=_progress)
+            if library_warnings:
+                result = replace(
+                    result,
+                    warnings=tuple(
+                        dict.fromkeys(
+                            (*result.warnings, "One or more unsupported workbook features may not have been preserved; manually inspect the sanitized copy.")
+                        )
+                    ),
+                )
+                print("[warning] Unsupported workbook features may not have been preserved. Review the audit and sanitized copy.")
+            print("Writing value-free local sanitization audit reports.")
+            audit_json_path, audit_markdown_path = write_audit_report(result, workbook_path)
+    except SanitizationBlocked as exc:
+        print(f"Sanitization blocked. {exc} Use the local scan report to identify items for review.", file=sys.stderr)
+        return 2
     file_summary = (
         f"- Sanitized workbook: {output_path}\n"
-        f"- JSON audit: {audit_json_path}\n"
-        f"- Markdown audit: {audit_markdown_path}"
+        f"- JSON audit: {output_path.with_name(audit_json_path.name)}\n"
+        f"- Markdown audit: {output_path.with_name(audit_markdown_path.name)}"
     )
     if result.validation_passed:
         print(
@@ -196,6 +223,42 @@ def _sanitize(
     return 1
 
 
+def _sanitize_directory(input_dir: Path, output_dir: Path, policy: SanitizationPolicy) -> int:
+    if not input_dir.is_dir():
+        print("Batch input must be an existing directory.", file=sys.stderr)
+        return 2
+    if input_dir.resolve() == output_dir.resolve():
+        print("Choose a batch output directory different from the input directory.", file=sys.stderr)
+        return 2
+    sources = sorted(
+        path for path in input_dir.iterdir()
+        if path.suffix.lower() == ".xlsx" and not path.name.startswith("~$") and path.is_file()
+    )
+    if not sources:
+        print("No .xlsx workbooks found in the input directory.", file=sys.stderr)
+        return 2
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    counts = [0, 0, 0]
+    for index, source in enumerate(sources, start=1):
+        print(f"Workbook {index}/{len(sources)}: {ascii(source.name)}", flush=True)
+        destination = output_dir / _default_sanitized_output(source).name
+        try:
+            status = _sanitize(source, destination, policy, batch=True)
+        except FileExistsError:
+            print("An output workbook or audit already exists. Existing files were kept.", file=sys.stderr)
+            status = 2
+        except Exception:
+            # Library exceptions may include workbook contents.
+            print("Workbook sanitization failed safely. No workbook content was displayed.", file=sys.stderr)
+            status = 2
+        counts[status] += 1
+
+    validated, unresolved, failed = counts
+    print(f"Batch complete. Validated: {validated}; unresolved risks: {unresolved}; blocked or failed: {failed}.")
+    return 2 if failed else int(bool(unresolved))
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
@@ -204,12 +267,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "scan":
             return _scan(args.input, args.output or _default_scan_output(args.input))
         if args.command == "sanitize":
-            return _sanitize(
-                args.input,
-                args.policy,
-                args.output or _default_sanitized_output(args.input),
-                args.use_conservative_policy,
-            )
+            from privacy_scanner.sanitizer import conservative_policy, load_policy
+
+            policy = conservative_policy() if args.use_conservative_policy else load_policy(args.policy)
+            if args.input_dir is not None:
+                input_dir = Path(args.input_dir)
+                output_dir = Path(args.output) if args.output is not None else input_dir / "sanitized"
+                return _sanitize_directory(input_dir, output_dir, policy)
+            input_path = Path(args.input)
+            if not input_path.is_file():
+                # Do not echo a user-supplied path: filenames can themselves be sensitive.
+                print("Input workbook was not found. Check its exact filename and path.", file=sys.stderr)
+                return 2
+            output_path = Path(args.output) if args.output else _default_sanitized_output(input_path)
+            return _sanitize(input_path, output_path, policy)
         if args.command == "policy" and args.policy_command == "init":
             _write_policy_template(args.output, args.evidence)
             print("Policy template created locally. Review it and set approved to true before sanitization.")

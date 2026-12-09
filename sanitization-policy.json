@@ -1,0 +1,63 @@
+{
+  "version": 1,
+  "approved": true,
+  "persistent_mapping": false,
+  "uncertain_action": "remove",
+  "unmatched_action": "block",
+  "formula_action": "remove",
+  "hyperlink_action": "remove_all",
+  "comment_action": "remove_all",
+  "metadata_action": "remove_all",
+  "defined_name_action": "remove_all",
+  "rules": [
+    {
+      "category": "personal_name",
+      "action": "pseudonymize"
+    },
+    {
+      "category": "email_address",
+      "action": "pseudonymize"
+    },
+    {
+      "category": "phone_number",
+      "action": "mask"
+    },
+    {
+      "category": "nik",
+      "action": "generalize"
+    },
+    {
+      "category": "npwp",
+      "action": "generalize"
+    },
+    {
+      "category": "employee_identifier",
+      "action": "pseudonymize"
+    },
+    {
+      "category": "organizational_identifier",
+      "action": "pseudonymize"
+    },
+    {
+      "category": "internal_url",
+      "action": "remove"
+    },
+    {
+      "category": "network_path",
+      "action": "remove"
+    },
+    {
+      "category": "credential_or_secret",
+      "action": "remove"
+    },
+    {
+      "category": "internal_system_reference",
+      "action": "remove"
+    },
+    {
+      "category": "confidential_business_reference",
+      "action": "remove"
+    }
+  ],
+  "exclusions": []
+}
